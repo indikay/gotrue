@@ -306,6 +306,10 @@ func (a *API) SAMLACS(w http.ResponseWriter, r *http.Request) error {
 		return internalServerError("Failed to set JWT cookie").WithInternalError(err)
 	}
 
+	if flowState == nil {
+		a.notifyLogin(token, grantParams.UserAgent)
+	}
+
 	if !utilities.IsRedirectURLValid(config, redirectTo) {
 		redirectTo = config.SiteURL
 	}

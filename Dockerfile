@@ -20,7 +20,7 @@ RUN adduser -D -u 1000 supabase
 
 RUN apk add --no-cache ca-certificates
 COPY --from=build /go/src/github.com/supabase/auth/auth /usr/local/bin/auth
-COPY --from=build /go/src/github.com/supabase/auth/migrations /usr/local/etc/auth/migrations/
+COPY --from=build /go/src/github.com/supabase/auth/migrations/20261225000000_security_mail_state.up.sql /usr/local/etc/auth/migrations/
 RUN ln -s /usr/local/bin/auth /usr/local/bin/gotrue
 
 ENV GOTRUE_DB_MIGRATIONS_PATH /usr/local/etc/auth/migrations

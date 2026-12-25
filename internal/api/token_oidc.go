@@ -237,5 +237,6 @@ func (a *API) IdTokenGrant(ctx context.Context, w http.ResponseWriter, r *http.R
 		}
 	}
 
+	a.notifyLogin(token, grantParams.UserAgent)
 	return sendJSON(w, http.StatusOK, token)
 }

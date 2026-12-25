@@ -221,6 +221,7 @@ func (a *API) ResourceOwnerPasswordGrant(ctx context.Context, w http.ResponseWri
 		return err
 	}
 
+	a.notifyLogin(token, grantParams.UserAgent)
 	token.WeakPassword = weakPasswordError
 
 	metering.RecordLogin("password", user.ID)
@@ -301,6 +302,10 @@ func (a *API) PKCE(ctx context.Context, w http.ResponseWriter, r *http.Request) 
 		return err
 	}
 
+	switch flowState.AuthenticationMethod {
+	case models.OAuth.String(), models.PasswordGrant.String(), models.SSOSAML.String(), models.MagicLink.String():
+		a.notifyLogin(token, grantParams.UserAgent)
+	}
 	return sendJSON(w, http.StatusOK, token)
 }
 

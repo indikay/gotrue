@@ -280,6 +280,9 @@ func (a *API) internalExternalProviderCallback(w http.ResponseWriter, r *http.Re
 		if err := a.setCookieTokens(config, token, false, w); err != nil {
 			return internalServerError("Failed to set JWT cookie. %s", err)
 		}
+		if getTargetUser(ctx) == nil && getInviteToken(ctx) == "" {
+			a.notifyLogin(token, grantParams.UserAgent)
+		}
 	}
 
 	http.Redirect(w, r, rurl, http.StatusFound)

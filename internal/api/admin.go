@@ -174,6 +174,7 @@ func (a *API) adminUserUpdate(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 
+	originalAddress := user.GetEmail()
 	if params.Password != nil {
 		password := *params.Password
 
@@ -293,6 +294,9 @@ func (a *API) adminUserUpdate(w http.ResponseWriter, r *http.Request) error {
 		return internalServerError("Error updating user").WithInternalError(err)
 	}
 
+	if params.Password != nil && *params.Password != "" && user.GetEmail() == originalAddress {
+		a.notifyPassword(user)
+	}
 	return sendJSON(w, http.StatusOK, user)
 }
 
