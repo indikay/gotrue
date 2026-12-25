@@ -138,6 +138,7 @@ func (a *API) UserUpdate(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 
+	originalAddress := user.GetEmail()
 	if params.Password != nil {
 		if config.Security.UpdatePasswordRequireReauthentication {
 			now := time.Now()
@@ -283,5 +284,8 @@ func (a *API) UserUpdate(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
+	if params.Password != nil && *params.Password != "" && user.GetEmail() == originalAddress {
+		a.notifyPassword(user)
+	}
 	return sendJSON(w, http.StatusOK, user)
 }

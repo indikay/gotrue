@@ -4,18 +4,31 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"net"
+	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/badoux/checkmail"
-	"github.com/sirupsen/logrus"
 	"github.com/supabase/auth/internal/conf"
 	"github.com/supabase/auth/internal/models"
 )
 
+// Numeric values match email/server.proto in email-service.
+const (
+	sendConfirmation     = 12
+	sendRecovery         = 13
+	sendPasswordChanged  = 28
+	sendNewDevice        = 29
+	sendInvitation       = 31
+	sendMagicLink        = 32
+	sendEmailChange      = 33
+	sendReauthentication = 34
+)
+
 type EmailBody struct {
+	UserID string `json:"userId,omitempty"`
 	To     string `json:"to"`
 	Action int    `json:"action"`
 	Data   string `json:"data"`
@@ -39,45 +52,59 @@ func (m MailService) ValidateEmail(email string) error {
 	return checkmail.ValidateFormat(email)
 }
 
-func closeBody(rsp *http.Response) {
-	if rsp != nil && rsp.Body != nil {
-		if err := rsp.Body.Close(); err != nil {
-			logrus.WithError(err).Warn("body close in hooks failed")
-		}
+// Only the fields required by each message leave the authentication service.
+// Do not send raw user metadata or separate copies of the link tokens.
+func (m *MailService) localized(user *models.User, to string, action int, fields map[string]string) error {
+	// An empty recipient would allow the email service to substitute the
+	// profile address, which must never receive the new address's token.
+	if strings.TrimSpace(to) == "" {
+		return fmt.Errorf("missing recipient for email action %d", action)
 	}
-}
-
-func (m *MailService) sendEmail(payload []byte) error {
-	// logrus.Infof("sendEmail %s", m.Config.MailService.URL)
+	locale, _ := user.UserMetaData["locale"].(string)
+	data, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(map[string][]EmailBody{"data": {{
+		UserID: user.ID.String(), To: to, Action: action, Data: string(data), Locale: locale,
+	}}})
+	if err != nil {
+		return err
+	}
 	client := http.Client{
-		Timeout: time.Second * time.Duration(m.Config.MailService.Timeout),
+		Timeout:       time.Second * time.Duration(m.Config.MailService.Timeout),
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-
-	payload = []byte(fmt.Sprintf("{\"data\": [%s]}", string(payload)))
-
-	for i := 0; i < m.Config.MailService.Retries; i++ {
-		req, err := http.NewRequest(http.MethodPost, m.Config.MailService.URL, bytes.NewBuffer(payload))
-		if err != nil {
-			return err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		// logrus.Infof("sendEmail Payload %s", string(payload))
-		rsp, err := client.Do(req)
-		if err != nil {
-			if terr, ok := err.(net.Error); ok && terr.Timeout() {
-				// timed out - try again?
-				if i == m.Config.MailService.Retries-1 {
-					closeBody(rsp)
-					return err
-				}
-				continue
-			}
-		} else {
-			logrus.Infof("sendEmail Status %s", rsp.Status)
-			break
-		}
+	// Never retry an ambiguous delivery. A timeout may follow an accepted send.
+	resp, err := client.Post(m.Config.MailService.URL, "application/json", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var result struct {
+		Code     *json.Number
+		MsgKey   string
+		ProtoKey string `json:"msg_key"`
+	}
+	if resp.StatusCode/100 != 2 || json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&result) != nil {
+		return fmt.Errorf("email service rejected action %d", action)
+	}
+	// Protobuf JSON can encode an int64 as "0", or omit its zero value.
+	const success = "SEND_EMAIL_SUCCESS"
+	if (result.Code != nil && result.Code.String() != "0") ||
+		(result.MsgKey != "" && result.MsgKey != success) ||
+		(result.ProtoKey != "" && result.ProtoKey != success) ||
+		(result.Code == nil && result.MsgKey == "" && result.ProtoKey == "") {
+		return fmt.Errorf("email service did not confirm action %d", action)
 	}
 	return nil
+}
+
+func displayName(user *models.User) string {
+	if name, ok := user.UserMetaData["name"].(string); ok && name != "" {
+		return name
+	}
+	return user.GetEmail()
 }
 
 // InviteMail sends a invite mail to a new user
@@ -92,28 +119,14 @@ func (m *MailService) InviteMail(user *models.User, otp, referrerURL string, ext
 		return err
 	}
 
-	data := map[string]interface{}{
-		"SiteURL":         m.Config.SiteURL,
-		"ConfirmationURL": externalURL.ResolveReference(path).String(),
-		"Email":           user.Email,
-		"Token":           otp,
-		"TokenHash":       user.ConfirmationToken,
-		"Data":            user.UserMetaData,
-		"RedirectTo":      referrerURL,
-	}
-
-	return m.Mailer.Mail(
-		user.GetEmail(),
-		withDefault(m.Config.Mailer.Subjects.Invite, "You have been invited"),
-		m.Config.Mailer.Templates.Invite,
-		defaultInviteMail,
-		data,
-	)
+	return m.localized(user, user.GetEmail(), sendInvitation, map[string]string{
+		"SiteURL": m.Config.SiteURL, "ConfirmationURL": externalURL.ResolveReference(path).String(), "Token": otp,
+	})
 }
 
 // ConfirmationMail sends a signup confirmation mail to a new user
 func (m *MailService) ConfirmationMail(user *models.User, otp, referrerURL string, externalURL *url.URL) error {
-	logrus.Infof("ConfirmationMail")
+
 	path, err := getPath(m.Config.Mailer.URLPaths.Confirmation, &EmailParams{
 		Token:      user.ConfirmationToken,
 		Type:       "signup",
@@ -123,113 +136,33 @@ func (m *MailService) ConfirmationMail(user *models.User, otp, referrerURL strin
 		return err
 	}
 
-	userName := user.UserMetaData["name"]
-	if userName == nil {
-		userName = user.GetEmail()
-	}
-	locale := user.UserMetaData["locale"]
-	if locale == nil {
-		locale = "en"
-	}
-	body := &EmailBody{To: user.GetEmail(), Action: 12, Data: fmt.Sprintf("{\"username\":\"%s\",\"verifyUrl\":\"%s\"}", userName.(string), externalURL.ResolveReference(path).String()), Locale: locale.(string)}
-	payload, err := json.Marshal(body)
-	if err != nil {
-		return err
-	}
-
-	return m.sendEmail(payload)
+	return m.localized(user, user.GetEmail(), sendConfirmation, map[string]string{
+		"username": displayName(user), "verifyUrl": externalURL.ResolveReference(path).String(),
+	})
 }
 
 // ReauthenticateMail sends a reauthentication mail to an authenticated user
 func (m *MailService) ReauthenticateMail(user *models.User, otp string) error {
-	data := map[string]interface{}{
-		"SiteURL": m.Config.SiteURL,
-		"Email":   user.Email,
-		"Token":   otp,
-		"Data":    user.UserMetaData,
-	}
-
-	return m.Mailer.Mail(
-		user.GetEmail(),
-		withDefault(m.Config.Mailer.Subjects.Reauthentication, "Confirm reauthentication"),
-		m.Config.Mailer.Templates.Reauthentication,
-		defaultReauthenticateMail,
-		data,
-	)
+	return m.localized(user, user.GetEmail(), sendReauthentication, map[string]string{"Token": otp})
 }
 
 // EmailChangeMail sends an email change confirmation mail to a user
 func (m *MailService) EmailChangeMail(user *models.User, otpNew, otpCurrent, referrerURL string, externalURL *url.URL) error {
-	type Email struct {
-		Address   string
-		Otp       string
-		TokenHash string
-		Subject   string
-		Template  string
+	targets := []struct{ address, code, hash string }{{user.EmailChange, otpNew, user.EmailChangeTokenNew}}
+	if m.Config.Mailer.SecureEmailChangeEnabled && user.GetEmail() != "" {
+		targets = append(targets, struct{ address, code, hash string }{user.GetEmail(), otpCurrent, user.EmailChangeTokenCurrent})
 	}
-	emails := []Email{
-		{
-			Address:   user.EmailChange,
-			Otp:       otpNew,
-			TokenHash: user.EmailChangeTokenNew,
-			Subject:   withDefault(m.Config.Mailer.Subjects.EmailChange, "Confirm Email Change"),
-			Template:  m.Config.Mailer.Templates.EmailChange,
-		},
-	}
-
-	currentEmail := user.GetEmail()
-	if m.Config.Mailer.SecureEmailChangeEnabled && currentEmail != "" {
-		emails = append(emails, Email{
-			Address:   currentEmail,
-			Otp:       otpCurrent,
-			TokenHash: user.EmailChangeTokenCurrent,
-			Subject:   withDefault(m.Config.Mailer.Subjects.Confirmation, "Confirm Email Address"),
-			Template:  m.Config.Mailer.Templates.EmailChange,
-		})
-	}
-
-	errors := make(chan error)
-	for _, email := range emails {
-		path, err := getPath(
-			m.Config.Mailer.URLPaths.EmailChange,
-			&EmailParams{
-				Token:      email.TokenHash,
-				Type:       "email_change",
-				RedirectTo: referrerURL,
-			},
-		)
+	for _, t := range targets {
+		path, err := getPath(m.Config.Mailer.URLPaths.EmailChange, &EmailParams{Token: t.hash, Type: "email_change", RedirectTo: referrerURL})
 		if err != nil {
 			return err
 		}
-		go func(address, token, tokenHash, template string) {
-			data := map[string]interface{}{
-				"SiteURL":         m.Config.SiteURL,
-				"ConfirmationURL": externalURL.ResolveReference(path).String(),
-				"Email":           user.GetEmail(),
-				"NewEmail":        user.EmailChange,
-				"Token":           token,
-				"TokenHash":       tokenHash,
-				"SendingTo":       address,
-				"Data":            user.UserMetaData,
-				"RedirectTo":      referrerURL,
-			}
-			errors <- m.Mailer.Mail(
-				address,
-				withDefault(m.Config.Mailer.Subjects.EmailChange, "Confirm Email Change"),
-				template,
-				defaultEmailChangeMail,
-				data,
-			)
-		}(email.Address, email.Otp, email.TokenHash, email.Template)
-	}
-
-	for i := 0; i < len(emails); i++ {
-		e := <-errors
-		if e != nil {
-			return e
+		if err = m.localized(user, t.address, sendEmailChange, map[string]string{
+			"Email": user.GetEmail(), "NewEmail": user.EmailChange, "ConfirmationURL": externalURL.ResolveReference(path).String(), "Token": t.code,
+		}); err != nil {
+			return err
 		}
 	}
-
 	return nil
 }
 
@@ -244,22 +177,9 @@ func (m *MailService) RecoveryMail(user *models.User, otp, referrerURL string, e
 		return err
 	}
 
-	userName := user.UserMetaData["name"]
-	if userName == nil {
-		userName = user.GetEmail()
-	}
-	locale := user.UserMetaData["locale"]
-	if locale == nil {
-		locale = "en"
-	}
-
-	body := &EmailBody{To: user.GetEmail(), Action: 13, Data: fmt.Sprintf("{\"username\":\"%s\",\"resetPasswordUrl\":\"%s\"}", userName, externalURL.ResolveReference(path).String()), Locale: locale.(string)}
-	payload, err := json.Marshal(body)
-	if err != nil {
-		return err
-	}
-
-	return m.sendEmail(payload)
+	return m.localized(user, user.GetEmail(), sendRecovery, map[string]string{
+		"username": displayName(user), "resetPasswordUrl": externalURL.ResolveReference(path).String(),
+	})
 }
 
 // MagicLinkMail sends a login link mail
@@ -273,23 +193,9 @@ func (m *MailService) MagicLinkMail(user *models.User, otp, referrerURL string, 
 		return err
 	}
 
-	data := map[string]interface{}{
-		"SiteURL":         m.Config.SiteURL,
-		"ConfirmationURL": externalURL.ResolveReference(path).String(),
-		"Email":           user.Email,
-		"Token":           otp,
-		"TokenHash":       user.RecoveryToken,
-		"Data":            user.UserMetaData,
-		"RedirectTo":      referrerURL,
-	}
-
-	return m.Mailer.Mail(
-		user.GetEmail(),
-		withDefault(m.Config.Mailer.Subjects.MagicLink, "Your Magic Link"),
-		m.Config.Mailer.Templates.MagicLink,
-		defaultMagicLinkMail,
-		data,
-	)
+	return m.localized(user, user.GetEmail(), sendMagicLink, map[string]string{
+		"ConfirmationURL": externalURL.ResolveReference(path).String(), "Token": otp,
+	})
 }
 
 // Send can be used to send one-off emails to users
@@ -352,4 +258,15 @@ func (m MailService) GetEmailActionLink(user *models.User, actionType, referrerU
 		return "", err
 	}
 	return externalURL.ResolveReference(path).String(), nil
+}
+
+// SecurityNotice sends only allowlisted details after an authenticated change.
+func (m *MailService) SecurityNotice(user *models.User, to, device string, at time.Time) error {
+	fields := map[string]string{"eventTime": at.UTC().Format("2006-01-02 15:04:05 UTC")}
+	action := sendPasswordChanged
+	if device != "" {
+		fields["device"] = device
+		action = sendNewDevice
+	}
+	return m.localized(user, to, action, fields)
 }

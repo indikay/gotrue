@@ -206,6 +206,9 @@ func (a *API) verifyGet(w http.ResponseWriter, r *http.Request, params *VerifyPa
 	}
 	rurl := params.RedirectTo
 	if isImplicitFlow(flowType) && token != nil {
+		if err == nil && params.Type == magicLinkVerification {
+			a.notifyLogin(token, grantParams.UserAgent)
+		}
 		q := url.Values{}
 		q.Set("type", params.Type)
 		rurl = token.AsRedirectURL(rurl, q)
@@ -284,6 +287,9 @@ func (a *API) verifyPost(w http.ResponseWriter, r *http.Request, params *VerifyP
 			"msg":  singleConfirmationAccepted,
 			"code": strconv.Itoa(http.StatusOK),
 		})
+	}
+	if params.Type == magicLinkVerification {
+		a.notifyLogin(token, grantParams.UserAgent)
 	}
 	return sendJSON(w, http.StatusOK, token)
 }
